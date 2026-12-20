@@ -43,6 +43,8 @@ Step 2 above, step by step:
 - **`No iCloud calendar named ...`:** the name in `ICLOUD_CALENDAR` must match exactly, including spaces. Run `python sync.py list` to see the names. A calendar can have a trailing space; if so, copy the name exactly.
 - **`Not signed in to Google yet`:** run `python sync.py auth`. The sign-in runs on the machine where you run it; if the browser can't reach the container's port 8765, run the sign-in on your PC with the same `client_secret.json` and copy the resulting `google_token.json` into the data folder.
 - **`Access blocked` at Google sign-in:** the Google account you use isn't on the Test users list. Add it under Audience, or publish the app.
+- **`above MAX_DELETES`:** many events are gone from iCloud, so the sync is holding its adds and deletes. If that is expected, run `docker exec -e MAX_DELETES=200 icloud-gcal-sync python sync.py once --dry-run`, check the list, then run it again without `--dry-run`.
+- **`can't read iCloud event ...`:** the log names the event. Deletes stay off until you fix or remove it in iCloud.
 - **Nothing copied:** `python sync.py once --dry-run` shows what would change. Check the calendar name first.
 - **Copies are created on every container start.** The container runs one sync as soon as it starts, then daily at `RUN_AT`. Restart it only when you want a sync.
 
@@ -57,12 +59,14 @@ Step 2 above, step by step:
 | `RUN_AT` | `03:30` | Daily sync time, 24-hour |
 | `PAST_DAYS` | `30` | Days back to copy |
 | `FUTURE_DAYS` | `365` | Days ahead to copy |
-| `MAX_DELETES` | `25` | If a run would delete more copies than this, it skips the deletes |
+| `MAX_DELETES` | `25` | If more events than this are gone from iCloud, the run skips adds and deletes |
 
 ## Safety
 
 - If iCloud returns no events, deletes are skipped.
-- If more than `MAX_DELETES` copies would be deleted, deletes are skipped that run.
+- If more than `MAX_DELETES` events are gone from iCloud, adds and deletes are skipped that run. Moved events and duplicate copies don't count toward the limit.
+- If an iCloud event can't be read, the others are still copied, but deletes are skipped that run.
+- A failed sync is retried after 15 minutes, up to three times, then at the next daily run.
 - Only events tagged by this script are ever changed or removed.
 
 ## Local tests
