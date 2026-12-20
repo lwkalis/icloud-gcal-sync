@@ -16,6 +16,16 @@ It is one-way and only touches its own copies. Events you add by hand on the Goo
 8. **Google sign-in (once).** Open the container console and run `python sync.py auth`. It prints a link. Open it on your PC, sign in, and approve. The sign-in listens on port 8765, so that port must be reachable from your PC during this step.
 9. **First run.** Run `python sync.py once --dry-run` to see what would change, then `python sync.py once`. After that the container keeps running and syncs daily at `RUN_AT`.
 
+## Recommended: Google service account
+
+This is the simplest option and does not expire. Do this instead of the sign-in steps below.
+
+1. In Google Cloud Console, open IAM & Admin > Service accounts, create one, and open it.
+2. Under Keys, choose Add key > Create new key > JSON. Save the file as `service_account.json` in the data folder. Treat it like a password.
+3. In Google Calendar, open the target calendar's settings > Share with specific people, add the service account's email address (it ends in `.iam.gserviceaccount.com`), and give it **Make changes to events** permission.
+
+The container uses the service account whenever `service_account.json` is present. The sign-in steps below are only needed if you don't use a service account.
+
 ## Google setup in detail
 
 Step 2 above, step by step:

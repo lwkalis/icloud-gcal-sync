@@ -49,6 +49,7 @@ class Config:
     future_days: int
     run_at: str
     max_deletes: int
+    service_account: Path = Path("/nope")  # robot key; preferred when present
 
 
 def load_config() -> Config:
@@ -67,6 +68,7 @@ def load_config() -> Config:
         future_days=int(os.environ.get("FUTURE_DAYS", "365")),
         run_at=os.environ.get("RUN_AT", "03:30"),
         max_deletes=int(os.environ.get("MAX_DELETES", "25")),
+        service_account=Path(os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", data_dir / "service_account.json")),
     )
     return cfg
 
@@ -184,9 +186,17 @@ def desired_copies(components: list, tz: ZoneInfo) -> dict[str, dict]:
 # --------------------------------------------------------------------------- Google
 
 def google_service(cfg: Config):
+    from googleapiclient.discovery import build
+
+    if cfg.service_account.exists():
+        # Robot account: no sign-in, no expiry. The calendar must be shared with its email.
+        from google.oauth2.service_account import Credentials as ServiceCredentials
+
+        creds = ServiceCredentials.from_service_account_file(str(cfg.service_account), scopes=GOOGLE_SCOPES)
+        return build("calendar", "v3", credentials=creds, cache_discovery=False)
+
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
-    from googleapiclient.discovery import build
 
     if not cfg.token_file.exists():
         sys.exit("Not signed in to Google yet. Run the 'auth' step first.")
