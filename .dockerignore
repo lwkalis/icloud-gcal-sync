@@ -1,0 +1,6 @@
+tests/
+unraid/
+data/
+.env
+*.json
+__pycache__/

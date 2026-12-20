@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""One-way sync: an iCloud (CalDAV) calendar -> its own Google calendar.
+
+Modes:
+  list                 Print the calendar names iCloud shows for this Apple ID.
+  auth                 One-time Google sign-in (prints a URL; listens on port 8765).
+  once [--dry-run]     Run one sync pass and exit.
+  loop                 Sync once at start, then once a day at RUN_AT (container default).
+
+Only events this script created are ever updated or deleted. Each copy carries a
+private Google "extended property" tag, so anything else on the target calendar is
+left alone.
+"""
+
+import argparse
+import hashlib
+import json
+import logging
+import os
+import sys
+import time
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ICLOUD_URL = "https://caldav.icloud.com/"
+GOOGLE_SCOPES = ["https://www.googleapis.com/auth/calendar.events"]
+TAG_KEY = "icloudSync"        # marks a copy as ours
+KEY_PROP = "icloudKey"        # stable id of the iCloud occurrence
+HASH_PROP = "icloudHash"      # hash of the copied content, to detect changes
+AUTH_PORT = 8765
+
+log = logging.getLogger("icloud-gcal-sync")
+
+
+# --------------------------------------------------------------------------- config
+
+@dataclass
+class Config:
+    icloud_user: str
+    icloud_password: str
+    icloud_calendar: str
+    google_calendar_id: str
+    client_secret: Path
+    token_file: Path
+    tz: ZoneInfo
+    past_days: int
+    future_days: int
+    run_at: str
+    max_deletes: int
+
+
+def load_config() -> Config:
+    data_dir = Path(os.environ.get("DATA_DIR", "/data"))
+    pw_file = Path(os.environ.get("ICLOUD_APP_PASSWORD_FILE", data_dir / "icloud_app_password"))
+    tz_name = os.environ.get("TZ", "UTC")
+    cfg = Config(
+        icloud_user=os.environ.get("ICLOUD_USER", ""),
+        icloud_password=pw_file.read_text().strip() if pw_file.exists() else "",
+        icloud_calendar=os.environ.get("ICLOUD_CALENDAR", "Family"),
+        google_calendar_id=os.environ.get("GOOGLE_CALENDAR_ID", ""),
+        client_secret=Path(os.environ.get("GOOGLE_CLIENT_SECRET", data_dir / "client_secret.json")),
+        token_file=Path(os.environ.get("GOOGLE_TOKEN_FILE", data_dir / "google_token.json")),
+        tz=ZoneInfo(tz_name),
+        past_days=int(os.environ.get("PAST_DAYS", "30")),
+        future_days=int(os.environ.get("FUTURE_DAYS", "365")),
+        run_at=os.environ.get("RUN_AT", "03:30"),
+        max_deletes=int(os.environ.get("MAX_DELETES", "25")),
+    )
+    return cfg
+
+
+def require(cfg: Config, *, google: bool = False) -> None:
+    missing = []
+    if not cfg.icloud_user:
+        missing.append("ICLOUD_USER")
+    if not cfg.icloud_password:
+        missing.append("icloud_app_password file (ICLOUD_APP_PASSWORD_FILE)")
+    if google and not cfg.google_calendar_id:
+        missing.append("GOOGLE_CALENDAR_ID")
+    if missing:
+        sys.exit("Missing configuration: " + ", ".join(missing))
+
+
+# --------------------------------------------------------------------------- iCloud
+
+def icloud_calendar(cfg: Config):
+    import caldav
+
+    client = caldav.DAVClient(url=ICLOUD_URL, username=cfg.icloud_user, password=cfg.icloud_password)
+    return client.principal().calendars()
+
+
+def list_icloud_calendars(cfg: Config) -> None:
+    for cal in icloud_calendar(cfg):
+        print(cal.get_display_name())
+
+
+def fetch_icloud_events(cfg: Config, start: datetime, end: datetime) -> list:
+    """Return VEVENT components in [start, end). Repeating events come back expanded,
+    one component per occurrence (server-side expansion)."""
+    calendars = icloud_calendar(cfg)
+    matches = [c for c in calendars if c.get_display_name() == cfg.icloud_calendar]
+    if not matches:
+        names = ", ".join(repr(c.get_display_name()) for c in calendars) or "(none)"
+        raise RuntimeError(f"No iCloud calendar named {cfg.icloud_calendar!r}. Found: {names}")
+    results = matches[0].search(start=start, end=end, event=True, server_expand=True, split_expanded=True)
+    return [r.icalendar_component for r in results]
+
+
+# --------------------------------------------------------------------------- conversion
+
+def occurrence_key(comp) -> str:
+    """Stable id for one occurrence: UID, plus RECURRENCE-ID for moved/overridden instances,
+    plus DTSTART so each expanded occurrence of a repeating event is distinct."""
+    uid = str(comp.get("UID", ""))
+    rid = comp.get("RECURRENCE-ID")
+    rid_text = rid.dt.isoformat() if rid is not None else ""
+    start = comp.get("DTSTART")
+    start_text = start.dt.isoformat() if start is not None else ""
+    return hashlib.sha256(f"{uid}|{rid_text}|{start_text}".encode()).hexdigest()[:40]
+
+
+def _aware(dt: datetime, tz: ZoneInfo) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=tz)
+
+
+def to_google_body(comp, tz: ZoneInfo) -> dict | None:
+    """Turn one iCloud VEVENT into a Google event body. Returns None to skip it."""
+    if str(comp.get("STATUS", "")).upper() == "CANCELLED":
+        return None
+    start_prop = comp.get("DTSTART")
+    if start_prop is None:
+        return None
+    s = start_prop.dt
+
+    if comp.get("DTEND") is not None:
+        e = comp.get("DTEND").dt
+    elif comp.get("DURATION") is not None:
+        e = s + comp.get("DURATION").dt
+    else:
+        e = s + timedelta(days=1) if not isinstance(s, datetime) else s
+
+    if not isinstance(s, datetime):  # all-day: Google's end date is exclusive, like iCalendar's
+        if e <= s:
+            e = s + timedelta(days=1)
+        start, end = {"date": s.isoformat()}, {"date": e.isoformat()}
+    else:
+        s = _aware(s, tz)
+        e = _aware(e, tz)
+        if e <= s:  # zero-length timed event: Google needs an end after the start
+            e = s + timedelta(minutes=30)
+        start, end = {"dateTime": s.isoformat()}, {"dateTime": e.isoformat()}
+
+    content = {
+        "summary": str(comp.get("SUMMARY", "(no title)")),
+        "start": start,
+        "end": end,
+        # iPhone already alerts you; no reminders or invitee emails on the copy.
+        "reminders": {"useDefault": False, "overrides": []},
+    }
+    if comp.get("DESCRIPTION"):
+        content["description"] = str(comp.get("DESCRIPTION"))
+    if comp.get("LOCATION"):
+        content["location"] = str(comp.get("LOCATION"))
+
+    digest = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+    body = dict(content)
+    body["extendedProperties"] = {"private": {TAG_KEY: "1", KEY_PROP: occurrence_key(comp), HASH_PROP: digest}}
+    return body
+
+
+def desired_copies(components: list, tz: ZoneInfo) -> dict[str, dict]:
+    """key -> Google body, de-duplicated."""
+    out: dict[str, dict] = {}
+    for comp in components:
+        body = to_google_body(comp, tz)
+        if body is not None:
+            out[body["extendedProperties"]["private"][KEY_PROP]] = body
+    return out
+
+
+# --------------------------------------------------------------------------- Google
+
+def google_service(cfg: Config):
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    if not cfg.token_file.exists():
+        sys.exit("Not signed in to Google yet. Run the 'auth' step first.")
+    creds = Credentials.from_authorized_user_file(str(cfg.token_file), GOOGLE_SCOPES)
+    if not creds.valid:
+        if creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+            cfg.token_file.write_text(creds.to_json())
+        else:
+            sys.exit("Google sign-in expired or revoked. Run the 'auth' step again.")
+    return build("calendar", "v3", credentials=creds, cache_discovery=False)
+
+
+def existing_copies(service, cal_id: str, tmin: datetime, tmax: datetime) -> tuple[dict[str, dict], list[dict]]:
+    """Return (key -> event, duplicate events) for copies made by this script in the window."""
+    found: dict[str, dict] = {}
+    dupes: list[dict] = []
+    token = None
+    while True:
+        resp = service.events().list(
+            calendarId=cal_id,
+            timeMin=tmin.isoformat(),
+            timeMax=tmax.isoformat(),
+            privateExtendedProperty=f"{TAG_KEY}=1",
+            singleEvents=False,
+            showDeleted=False,
+            maxResults=2500,
+            pageToken=token,
+        ).execute()
+        for ev in resp.get("items", []):
+            key = ev.get("extendedProperties", {}).get("private", {}).get(KEY_PROP)
+            if not key:
+                continue
+            if key in found:
+                dupes.append(ev)  # left over from an interrupted run; keep one copy
+            else:
+                found[key] = ev
+        token = resp.get("nextPageToken")
+        if not token:
+            return found, dupes
+
+
+# --------------------------------------------------------------------------- sync
+
+def plan(desired: dict[str, dict], existing: dict[str, dict], dupes: list[dict]):
+    creates, updates, deletes, unchanged = [], [], [], 0
+    for key, body in desired.items():
+        ev = existing.get(key)
+        if ev is None:
+            creates.append(body)
+        elif ev.get("extendedProperties", {}).get("private", {}).get(HASH_PROP) != body["extendedProperties"]["private"][HASH_PROP]:
+            updates.append((ev["id"], body))
+        else:
+            unchanged += 1
+    deletes = [ev for key, ev in existing.items() if key not in desired] + dupes
+    return creates, updates, deletes, unchanged
+
+
+def sync(cfg: Config, dry_run: bool = False) -> dict:
+    require(cfg, google=True)
+    now = datetime.now(cfg.tz)
+    tmin = now - timedelta(days=cfg.past_days)
+    tmax = now + timedelta(days=cfg.future_days)
+
+    components = fetch_icloud_events(cfg, tmin, tmax)
+    desired = desired_copies(components, cfg.tz)
+    log.info("iCloud: %d events in window (%d after de-duplication)", len(components), len(desired))
+
+    service = google_service(cfg)
+    existing, dupes = existing_copies(service, cfg.google_calendar_id, tmin, tmax)
+    creates, updates, deletes, unchanged = plan(desired, existing, dupes)
+
+    # Safety stops: an empty iCloud answer usually means a failed login or a glitch,
+    # and a big delete count usually means the calendar was renamed or emptied.
+    if desired == {} and existing:
+        log.warning("iCloud returned no events but %d copies exist; skipping deletes", len(existing))
+        deletes = []
+    elif len(deletes) > cfg.max_deletes:
+        log.warning("%d deletes planned, above MAX_DELETES=%d; skipping deletes this run",
+                    len(deletes), cfg.max_deletes)
+        deletes = []
+
+    errors = 0
+    if dry_run:
+        for body in creates:
+            log.info("[dry-run] would add: %s %s", body["summary"], body["start"])
+        for eid, body in updates:
+            log.info("[dry-run] would update: %s %s", body["summary"], body["start"])
+        for ev in deletes:
+            log.info("[dry-run] would delete: %s", ev.get("summary", "(no title)"))
+    else:
+        cal = cfg.google_calendar_id
+        for body in creates:
+            try:
+                service.events().insert(calendarId=cal, body=body, sendUpdates="none").execute()
+            except Exception as exc:  # keep going; the next run retries
+                errors += 1
+                log.error("add failed for %s: %s", body["summary"], exc)
+        for eid, body in updates:
+            try:
+                service.events().update(calendarId=cal, eventId=eid, body=body, sendUpdates="none").execute()
+            except Exception as exc:
+                errors += 1
+                log.error("update failed for %s: %s", body["summary"], exc)
+        for ev in deletes:
+            try:
+                service.events().delete(calendarId=cal, eventId=ev["id"], sendUpdates="none").execute()
+            except Exception as exc:
+                if getattr(getattr(exc, "resp", None), "status", None) in (404, 410):
+                    continue  # already gone
+                errors += 1
+                log.error("delete failed for %s: %s", ev.get("summary", "(no title)"), exc)
+
+    summary = {
+        "in_icloud": len(desired),
+        "added": len(creates),
+        "updated": len(updates),
+        "deleted": len(deletes),
+        "unchanged": unchanged,
+        "errors": errors,
+    }
+    prefix = "[dry-run] " if dry_run else ""
+    log.info("%ssync done: %d in iCloud window, %d added, %d updated, %d deleted, %d unchanged, %d errors",
+             prefix, summary["in_icloud"], summary["added"], summary["updated"],
+             summary["deleted"], summary["unchanged"], summary["errors"])
+    return summary
+
+
+# --------------------------------------------------------------------------- auth + loop
+
+def auth(cfg: Config) -> None:
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
+    if not cfg.client_secret.exists():
+        sys.exit(f"Missing {cfg.client_secret}. Copy client_secret.json into the data folder.")
+    flow = InstalledAppFlow.from_client_secrets_file(str(cfg.client_secret), GOOGLE_SCOPES)
+    creds = flow.run_local_server(
+        host="localhost",
+        bind_addr="0.0.0.0",  # listen inside the container; Docker publishes it on the host
+        port=AUTH_PORT,
+        open_browser=False,
+        authorization_prompt_message="Open this link on your PC and sign in:\n{url}\n",
+        timeout_seconds=600,
+    )
+    cfg.token_file.write_text(creds.to_json())
+    os.chmod(cfg.token_file, 0o600)
+    print(f"Saved Google token to {cfg.token_file}")
+
+
+def next_run_after(now: datetime, run_at: str) -> datetime:
+    hour, minute = (int(x) for x in run_at.split(":"))
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    return target if target > now else target + timedelta(days=1)
+
+
+def loop(cfg: Config) -> None:
+    log.info("Starting: one sync now, then daily at %s (%s)", cfg.run_at, cfg.tz.key)
+    while True:
+        try:
+            sync(cfg)
+        except (Exception, SystemExit) as exc:  # sys.exit() is used for "not signed in yet" etc.
+            log.error("sync failed: %s; will retry at the next scheduled time", exc)
+        nxt = next_run_after(datetime.now(cfg.tz), cfg.run_at)
+        log.info("next sync at %s", nxt.isoformat(timespec="minutes"))
+        # Sleep in short steps so a clock change or container restart is handled cleanly.
+        while datetime.now(cfg.tz) < nxt:
+            time.sleep(min(60, max(1, (nxt - datetime.now(cfg.tz)).total_seconds())))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=["list", "auth", "once", "loop"])
+    parser.add_argument("--dry-run", action="store_true", help="with 'once': show what would change, write nothing")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+    cfg = load_config()
+
+    if args.command == "list":
+        require(cfg)
+        list_icloud_calendars(cfg)
+    elif args.command == "auth":
+        auth(cfg)
+    elif args.command == "once":
+        sync(cfg, dry_run=args.dry_run)
+    elif args.command == "loop":
+        require(cfg, google=True)
+        loop(cfg)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
