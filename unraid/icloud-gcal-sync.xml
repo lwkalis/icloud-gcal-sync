@@ -13,7 +13,7 @@
   <Category>Tools:</Category>
   <WebUI></WebUI>
   <TemplateURL></TemplateURL>
-  <Icon>https://raw.githubusercontent.com/lwkalis/icloud-gcal-sync/main/icons/icloud-gcal-sync.svg</Icon>
+  <Icon>https://raw.githubusercontent.com/lwkalis/icloud-gcal-sync/main/icons/icloud-gcal-sync.png</Icon>
   <ExtraParams>--user=99:100</ExtraParams>
   <PostArgs></PostArgs>
   <CPUset></CPUset>
