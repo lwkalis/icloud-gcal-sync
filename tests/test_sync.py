@@ -24,8 +24,15 @@ def comps(ics: str) -> list:
     return [c for c in cal.walk() if c.name == "VEVENT"]
 
 
+class FakeHttpError(Exception):
+    def __init__(self, status):
+        super().__init__(f"HTTP {status}")
+        self.resp = mock.Mock(status=status)
+
+
 class FakeEvents:
     def __init__(self, store):
+        self.used_ids = set()  # like Google, an id stays taken after its event is deleted
         self.store = store  # id -> event dict
         self._ids = itertools.count(1)
         self.calls = []
@@ -39,7 +46,10 @@ class FakeEvents:
         return _Exec({"items": items})
 
     def insert(self, calendarId, body, sendUpdates):
-        eid = f"copy{next(self._ids)}"
+        eid = body.get("id") or f"copy{next(self._ids)}"
+        if eid in self.used_ids:
+            raise FakeHttpError(409)
+        self.used_ids.add(eid)
         ev = dict(body, id=eid)
         self.store[eid] = ev
         self.calls.append(("insert", eid))
@@ -60,7 +70,7 @@ class _Exec:
     def __init__(self, value):
         self.value = value
 
-    def execute(self):
+    def execute(self, num_retries=0):
         return self.value
 
 
@@ -131,6 +141,16 @@ END:VEVENT
 END:VCALENDAR"""
 
 
+def weekly_series(hour: int, count: int = 56) -> list:
+    """A repeating event as iCloud expands it: one VEVENT per week, in UTC."""
+    events = []
+    for week in range(count):
+        day = (datetime(2026, 3, 3) + timedelta(weeks=week)).strftime("%Y%m%d")
+        events.append(f"BEGIN:VEVENT\nUID:soccer-2\nRECURRENCE-ID:{day}T{hour}0000Z\n"
+                      f"DTSTART:{day}T{hour}0000Z\nDTEND:{day}T{hour}3000Z\nSUMMARY:Soccer\nEND:VEVENT")
+    return comps("BEGIN:VCALENDAR\n" + "\n".join(events) + "\nEND:VCALENDAR")
+
+
 class ConversionTests(unittest.TestCase):
     def test_timed_event_copies_fields_and_drops_alarm(self):
         body = sync.to_google_body(comps(ONE_OFF)[0], TZ)
@@ -151,7 +171,7 @@ class ConversionTests(unittest.TestCase):
         self.assertIsNone(sync.to_google_body(comps(CANCELLED)[0], TZ))
 
     def test_moved_occurrence_gets_its_own_key(self):
-        desired = sync.desired_copies(comps(WEEKLY_EXPANDED), TZ)
+        desired, _ = sync.desired_copies(comps(WEEKLY_EXPANDED), TZ)
         self.assertEqual(len(desired), 3)
 
     def test_key_is_stable_and_google_safe(self):
@@ -169,7 +189,7 @@ class ConversionTests(unittest.TestCase):
 
 class PlanTests(unittest.TestCase):
     def test_plan_add_update_delete_unchanged(self):
-        desired = sync.desired_copies(comps(ONE_OFF) + comps(ALL_DAY), TZ)
+        desired, _ = sync.desired_copies(comps(ONE_OFF) + comps(ALL_DAY), TZ)
         dentist_key = sync.occurrence_key(comps(ONE_OFF)[0])
         existing = {
             dentist_key: {"id": "d1", "summary": "Dentist",
@@ -247,7 +267,8 @@ class SyncEndToEndTests(unittest.TestCase):
         self.icloud = comps(ONE_OFF)  # 30 copies would go; cap is 5
         s = self.run_sync()
         self.assertEqual(s["deleted"], 0)
-        self.assertEqual(len(self.service.store), 30 + 1)
+        self.assertEqual((s["deletes_skipped"], s["adds_skipped"]), (30, 1))
+        self.assertEqual(len(self.service.store), 30)
 
     def test_duplicate_copies_from_interrupted_run_are_removed(self):
         self.icloud = comps(ONE_OFF)
@@ -265,8 +286,145 @@ class SyncEndToEndTests(unittest.TestCase):
         self.assertEqual(s["added"], 2)
         self.assertEqual(self.service.store, {})
 
+    def test_moving_a_long_series_replaces_it_despite_the_cap(self):
+        self.icloud = weekly_series(hour=17)
+        self.run_sync()
+        self.icloud = weekly_series(hour=18)
+        s = self.run_sync()
+        self.assertEqual((s["added"], s["deleted"], s["deletes_skipped"]), (56, 56, 0))
+        self.assertEqual(len(self.service.store), 56)
+
+    def test_more_duplicates_than_the_cap_are_still_removed(self):
+        self.icloud = weekly_series(hour=17)
+        self.run_sync()
+        for eid, ev in list(self.service.store.items()):
+            self.service.store["twin" + eid] = dict(ev, id="twin" + eid)
+        self.assertEqual(self.run_sync()["deleted"], 56)
+        self.assertEqual(len(self.service.store), 56)
+
+    def test_copies_from_older_version_get_the_uid_tag_in_place(self):
+        self.icloud = comps(ONE_OFF)
+        self.run_sync()
+        old = self.service.store.pop(next(iter(self.service.store)))
+        del old["extendedProperties"]["private"]["icloudUid"]
+        self.service.store["random1"] = dict(old, id="random1")
+        s = self.run_sync()
+        self.assertEqual((s["added"], s["updated"], s["deleted"]), (0, 1, 0))
+        self.assertEqual(list(self.service.store), ["random1"])
+        self.assertEqual(self.run_sync()["unchanged"], 1)
+
+    def test_unreadable_event_does_not_stop_others_or_cause_deletes(self):
+        self.icloud = comps(ONE_OFF) + comps(ALL_DAY)
+        self.run_sync()
+        mixed = ONE_OFF.replace("DTSTART;TZID=America/Detroit:20260301T090000", "DTSTART;VALUE=DATE:20260301")
+        no_start = ONE_OFF.replace("DTSTART;TZID=America/Detroit:20260301T090000\n", "")
+        garbage = ONE_OFF.replace("DTSTART;TZID=America/Detroit:20260301T090000", "DTSTART:2026XX01T090000")
+        for bad in (mixed, no_start, garbage):
+            with self.subTest(bad=bad):
+                self.icloud = comps(bad) + comps(WEEKLY_EXPANDED)  # Trip is gone as well
+                s = self.run_sync()
+                self.assertEqual((s["unreadable"], s["deleted"], s["deletes_skipped"]), (1, 0, 2))
+                self.assertEqual(len(self.service.store), 5)
+
+    def test_add_whose_reply_was_lost_makes_no_duplicate(self):
+        self.icloud = comps(ONE_OFF)
+        self.run_sync()
+        # An overlapping run listed Google before the copy existed, so it adds again.
+        with mock.patch.object(sync, "existing_copies", return_value=({}, [])):
+            s = self.run_sync()
+        self.assertEqual((s["added"], s["errors"]), (1, 0))
+        self.assertEqual(len(self.service.store), 1)
+
+    def test_event_deleted_then_restored_comes_back(self):
+        self.icloud = comps(ONE_OFF) + comps(ALL_DAY)
+        self.run_sync()
+        self.icloud = comps(ALL_DAY)
+        self.run_sync()
+        self.icloud = comps(ONE_OFF) + comps(ALL_DAY)
+        for refuse_revival in (False, True):
+            with self.subTest(refuse_revival=refuse_revival):
+                patch = mock.patch.object(self.service.events(), "update", side_effect=FakeHttpError(404))
+                if refuse_revival:
+                    key = sync.occurrence_key(comps(ONE_OFF)[0])
+                    self.service.store.pop(key)
+                    with patch:
+                        s = self.run_sync()
+                else:
+                    s = self.run_sync()
+                self.assertEqual((s["added"], s["errors"]), (1, 0))
+                self.assertEqual(self.titles(), ["Dentist", "Trip"])
+                self.assertEqual(self.run_sync()["unchanged"], 2)
+
+    def test_summary_counts_successes_only(self):
+        self.icloud = comps(ONE_OFF) + comps(ALL_DAY)
+        real = self.service.events().insert
+
+        def insert(calendarId, body, sendUpdates):
+            if body["summary"] == "Trip":
+                raise FakeHttpError(403)
+            return real(calendarId, body, sendUpdates)
+
+        with mock.patch.object(self.service.events(), "insert", side_effect=insert):
+            s = self.run_sync()
+        self.assertEqual((s["added"], s["errors"]), (1, 1))
+
+    def test_every_google_call_asks_for_retries(self):
+        seen = []
+
+        def execute(call, num_retries=0):
+            seen.append(num_retries)
+            return call.value
+
+        with mock.patch.object(_Exec, "execute", execute):
+            self.icloud = comps(ONE_OFF) + comps(ALL_DAY)
+            self.run_sync()
+            self.icloud = comps(ONE_OFF.replace("Dentist", "Dentist moved"))
+            s = self.run_sync()
+        self.assertEqual((s["updated"], s["deleted"]), (1, 1))
+        self.assertEqual(set(seen), {sync.GOOGLE_RETRIES})
+
+    def test_once_exit_code_reports_problems(self):
+        ok = {"errors": 0, "unreadable": 0}
+        for result, code in ((ok, 0), (dict(ok, errors=1), 1), (dict(ok, unreadable=1), 1)):
+            with mock.patch.object(sync, "load_config"), mock.patch.object(sync, "sync", return_value=result):
+                self.assertEqual(sync.main(["once"]), code)
+
 
 class ScheduleTests(unittest.TestCase):
+    def test_failed_sync_is_retried_soon_then_left_until_the_daily_run(self):
+        now = datetime(2026, 12, 20, 4, 0, tzinfo=TZ)
+        soon, daily = now + timedelta(minutes=15), datetime(2026, 12, 21, 3, 30, tzinfo=TZ)
+        self.assertEqual([sync.next_attempt(now, "03:30", n) for n in range(5)], [daily, soon, soon, soon, daily])
+
+    def test_retry_never_passes_the_daily_run(self):
+        now = datetime(2026, 12, 20, 3, 25, tzinfo=TZ)
+        self.assertEqual(sync.next_attempt(now, "03:30", 1), datetime(2026, 12, 20, 3, 30, tzinfo=TZ))
+
+    def test_loop_retries_three_times_then_waits_for_the_daily_run(self):
+        class Clock(datetime):
+            current = datetime(2026, 12, 20, 4, 0, tzinfo=TZ)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        runs = []
+
+        def failing_sync(cfg):
+            runs.append(Clock.current)
+            if len(runs) == 6:
+                raise KeyboardInterrupt  # leave the endless loop
+            raise RuntimeError("iCloud is down")
+
+        def sleep(seconds):
+            Clock.current += timedelta(seconds=seconds)
+
+        with mock.patch.object(sync, "datetime", Clock), mock.patch.object(sync, "sync", failing_sync), \
+                mock.patch.object(sync.time, "sleep", sleep), self.assertRaises(KeyboardInterrupt):
+            sync.loop(mock.Mock(tz=TZ, run_at="03:30"))
+        self.assertEqual([t.strftime("%d %H:%M") for t in runs],
+                         ["20 04:00", "20 04:15", "20 04:30", "20 04:45", "21 03:30", "21 03:45"])
+
     def test_next_run_later_today(self):
         now = datetime(2026, 12, 20, 1, 0, tzinfo=TZ)
         self.assertEqual(sync.next_run_after(now, "03:30"), datetime(2026, 12, 20, 3, 30, tzinfo=TZ))

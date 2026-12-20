@@ -29,6 +29,10 @@ GOOGLE_SCOPES = ["https://www.googleapis.com/auth/calendar.events"]
 TAG_KEY = "icloudSync"        # marks a copy as ours
 KEY_PROP = "icloudKey"        # stable id of the iCloud occurrence
 HASH_PROP = "icloudHash"      # hash of the copied content, to detect changes
+UID_PROP = "icloudUid"        # hash of the iCloud UID; stays the same when an event moves
+GOOGLE_RETRIES = 5            # per Google call, with backoff, for rate limits and outages
+RETRY_MINUTES = 15            # wait before repeating a failed daily sync
+MAX_SYNC_RETRIES = 3          # then wait for the next scheduled time
 AUTH_PORT = 8765
 
 log = logging.getLogger("icloud-gcal-sync")
@@ -124,17 +128,22 @@ def occurrence_key(comp) -> str:
     return hashlib.sha256(f"{uid}|{rid_text}|{start_text}".encode()).hexdigest()[:40]
 
 
+def uid_hash(comp) -> str:
+    return hashlib.sha256(str(comp.get("UID", "")).encode()).hexdigest()[:40]
+
+
 def _aware(dt: datetime, tz: ZoneInfo) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=tz)
 
 
 def to_google_body(comp, tz: ZoneInfo) -> dict | None:
-    """Turn one iCloud VEVENT into a Google event body. Returns None to skip it."""
+    """Turn one iCloud VEVENT into a Google event body. Returns None to skip a
+    cancelled event; raises if the event can't be read."""
     if str(comp.get("STATUS", "")).upper() == "CANCELLED":
         return None
     start_prop = comp.get("DTSTART")
     if start_prop is None:
-        return None
+        raise ValueError("event has no start time")
     s = start_prop.dt
 
     if comp.get("DTEND") is not None:
@@ -169,21 +178,60 @@ def to_google_body(comp, tz: ZoneInfo) -> dict | None:
 
     digest = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
     body = dict(content)
-    body["extendedProperties"] = {"private": {TAG_KEY: "1", KEY_PROP: occurrence_key(comp), HASH_PROP: digest}}
+    body["extendedProperties"] = {"private": {
+        TAG_KEY: "1", KEY_PROP: occurrence_key(comp), HASH_PROP: digest, UID_PROP: uid_hash(comp)}}
     return body
 
 
-def desired_copies(components: list, tz: ZoneInfo) -> dict[str, dict]:
-    """key -> Google body, de-duplicated."""
+def desired_copies(components: list, tz: ZoneInfo) -> tuple[dict[str, dict], int]:
+    """Return (key -> Google body, de-duplicated; number of events that couldn't be read)."""
     out: dict[str, dict] = {}
+    unreadable = 0
     for comp in components:
-        body = to_google_body(comp, tz)
+        try:
+            body = to_google_body(comp, tz)
+        except Exception as exc:  # one bad event must not stop the rest
+            unreadable += 1
+            title = comp.get("SUMMARY", "(no title)") if comp is not None else "(empty event)"
+            log.error("can't read iCloud event %s: %s", title, exc)
+            continue
         if body is not None:
-            out[body["extendedProperties"]["private"][KEY_PROP]] = body
-    return out
+            out[_private(body, KEY_PROP)] = body
+    return out, unreadable
 
 
 # --------------------------------------------------------------------------- Google
+
+def _private(ev: dict, prop: str) -> str | None:
+    return ev.get("extendedProperties", {}).get("private", {}).get(prop)
+
+
+def _status(exc: Exception) -> int | None:
+    return getattr(getattr(exc, "resp", None), "status", None)
+
+
+def add_copy(service, cal_id: str, body: dict) -> None:
+    """Insert a copy under an id derived from its key, so adding it twice can't make two."""
+    events = service.events()
+    event_id = _private(body, KEY_PROP)
+    try:
+        events.insert(calendarId=cal_id, body=dict(body, id=event_id),
+                      sendUpdates="none").execute(num_retries=GOOGLE_RETRIES)
+        return
+    except Exception as exc:
+        if _status(exc) != 409:
+            raise
+    # The id is taken: added moments ago (lost reply, overlapping run) or deleted earlier.
+    # "confirmed" brings a deleted copy back.
+    try:
+        events.update(calendarId=cal_id, eventId=event_id, body=dict(body, status="confirmed"),
+                      sendUpdates="none").execute(num_retries=GOOGLE_RETRIES)
+    except Exception as exc:
+        if _status(exc) not in (404, 410):
+            raise
+        # Google won't revive that id, so let it choose a new one.
+        events.insert(calendarId=cal_id, body=body, sendUpdates="none").execute(num_retries=GOOGLE_RETRIES)
+
 
 def google_service(cfg: Config):
     from googleapiclient.discovery import build
@@ -225,9 +273,9 @@ def existing_copies(service, cal_id: str, tmin: datetime, tmax: datetime) -> tup
             showDeleted=False,
             maxResults=2500,
             pageToken=token,
-        ).execute()
+        ).execute(num_retries=GOOGLE_RETRIES)
         for ev in resp.get("items", []):
-            key = ev.get("extendedProperties", {}).get("private", {}).get(KEY_PROP)
+            key = _private(ev, KEY_PROP)
             if not key:
                 continue
             if key in found:
@@ -247,7 +295,8 @@ def plan(desired: dict[str, dict], existing: dict[str, dict], dupes: list[dict])
         ev = existing.get(key)
         if ev is None:
             creates.append(body)
-        elif ev.get("extendedProperties", {}).get("private", {}).get(HASH_PROP) != body["extendedProperties"]["private"][HASH_PROP]:
+        elif any(_private(ev, p) != _private(body, p) for p in (HASH_PROP, UID_PROP)):
+            # A missing UID_PROP means an older version made the copy; updating it adds the tag.
             updates.append((ev["id"], body))
         else:
             unchanged += 1
@@ -262,7 +311,7 @@ def sync(cfg: Config, dry_run: bool = False) -> dict:
     tmax = now + timedelta(days=cfg.future_days)
 
     components = fetch_icloud_events(cfg, tmin, tmax)
-    desired = desired_copies(components, cfg.tz)
+    desired, unreadable = desired_copies(components, cfg.tz)
     log.info("iCloud: %d events in window (%d after de-duplication)", len(components), len(desired))
 
     service = google_service(cfg)
@@ -271,15 +320,26 @@ def sync(cfg: Config, dry_run: bool = False) -> dict:
 
     # Safety stops: an empty iCloud answer usually means a failed login or a glitch,
     # and a big delete count usually means the calendar was renamed or emptied.
-    if desired == {} and existing:
+    # Moved events and duplicate copies don't count: the event itself is still there.
+    live_uids = {_private(body, UID_PROP) for body in desired.values()}
+    dupe_ids = {ev["id"] for ev in dupes}
+    vanished = [ev for ev in deletes if ev["id"] not in dupe_ids and _private(ev, UID_PROP) not in live_uids]
+    planned_adds, planned_deletes = len(creates), len(deletes)
+    if unreadable:
+        log.warning("%d iCloud events could not be read; skipping deletes this run", unreadable)
+        deletes = []
+    elif desired == {} and existing:
         log.warning("iCloud returned no events but %d copies exist; skipping deletes", len(existing))
         deletes = []
-    elif len(deletes) > cfg.max_deletes:
-        log.warning("%d deletes planned, above MAX_DELETES=%d; skipping deletes this run",
-                    len(deletes), cfg.max_deletes)
-        deletes = []
+    elif len(vanished) > cfg.max_deletes:
+        # Hold the adds too, or moved events would appear at both the old and new times.
+        log.warning("%d events are gone from iCloud, above MAX_DELETES=%d; skipping adds and deletes this run",
+                    len(vanished), cfg.max_deletes)
+        creates, deletes = [], []
+    adds_skipped = planned_adds - len(creates)
+    deletes_skipped = planned_deletes - len(deletes)
 
-    errors = 0
+    added = updated = deleted = errors = 0
     if dry_run:
         for body in creates:
             log.info("[dry-run] would add: %s %s", body["summary"], body["start"])
@@ -287,41 +347,49 @@ def sync(cfg: Config, dry_run: bool = False) -> dict:
             log.info("[dry-run] would update: %s %s", body["summary"], body["start"])
         for ev in deletes:
             log.info("[dry-run] would delete: %s", ev.get("summary", "(no title)"))
+        added, updated, deleted = len(creates), len(updates), len(deletes)
     else:
         cal = cfg.google_calendar_id
         for body in creates:
             try:
-                service.events().insert(calendarId=cal, body=body, sendUpdates="none").execute()
+                add_copy(service, cal, body)
+                added += 1
             except Exception as exc:  # keep going; the next run retries
                 errors += 1
                 log.error("add failed for %s: %s", body["summary"], exc)
         for eid, body in updates:
             try:
-                service.events().update(calendarId=cal, eventId=eid, body=body, sendUpdates="none").execute()
+                service.events().update(calendarId=cal, eventId=eid, body=body,
+                                        sendUpdates="none").execute(num_retries=GOOGLE_RETRIES)
+                updated += 1
             except Exception as exc:
                 errors += 1
                 log.error("update failed for %s: %s", body["summary"], exc)
         for ev in deletes:
             try:
-                service.events().delete(calendarId=cal, eventId=ev["id"], sendUpdates="none").execute()
+                service.events().delete(calendarId=cal, eventId=ev["id"],
+                                        sendUpdates="none").execute(num_retries=GOOGLE_RETRIES)
+                deleted += 1
             except Exception as exc:
-                if getattr(getattr(exc, "resp", None), "status", None) in (404, 410):
+                if _status(exc) in (404, 410):
                     continue  # already gone
                 errors += 1
                 log.error("delete failed for %s: %s", ev.get("summary", "(no title)"), exc)
 
     summary = {
         "in_icloud": len(desired),
-        "added": len(creates),
-        "updated": len(updates),
-        "deleted": len(deletes),
+        "added": added,
+        "updated": updated,
+        "deleted": deleted,
         "unchanged": unchanged,
+        "adds_skipped": adds_skipped,
+        "deletes_skipped": deletes_skipped,
+        "unreadable": unreadable,
         "errors": errors,
     }
-    prefix = "[dry-run] " if dry_run else ""
-    log.info("%ssync done: %d in iCloud window, %d added, %d updated, %d deleted, %d unchanged, %d errors",
-             prefix, summary["in_icloud"], summary["added"], summary["updated"],
-             summary["deleted"], summary["unchanged"], summary["errors"])
+    log.info("%ssync done: %d in iCloud window, %d added, %d updated, %d deleted, %d unchanged, "
+             "%d adds skipped, %d deletes skipped, %d unreadable, %d errors",
+             "[dry-run] " if dry_run else "", *summary.values())
     return summary
 
 
@@ -352,14 +420,27 @@ def next_run_after(now: datetime, run_at: str) -> datetime:
     return target if target > now else target + timedelta(days=1)
 
 
+def next_attempt(now: datetime, run_at: str, failures: int) -> datetime:
+    """Next daily run, or sooner if the last sync failed and has retries left."""
+    scheduled = next_run_after(now, run_at)
+    if 0 < failures <= MAX_SYNC_RETRIES:
+        return min(scheduled, now + timedelta(minutes=RETRY_MINUTES))
+    return scheduled
+
+
 def loop(cfg: Config) -> None:
     log.info("Starting: one sync now, then daily at %s (%s)", cfg.run_at, cfg.tz.key)
+    failures = 0  # in a row, since the last success or the last time retries ran out
     while True:
         try:
-            sync(cfg)
+            failed = sync(cfg)["errors"] > 0
         except (Exception, SystemExit) as exc:  # sys.exit() is used for "not signed in yet" etc.
-            log.error("sync failed: %s; will retry at the next scheduled time", exc)
-        nxt = next_run_after(datetime.now(cfg.tz), cfg.run_at)
+            log.error("sync failed: %s", exc)
+            failed = True
+        failures = failures + 1 if failed else 0
+        nxt = next_attempt(datetime.now(cfg.tz), cfg.run_at, failures)
+        if failures > MAX_SYNC_RETRIES:
+            failures = 0
         log.info("next sync at %s", nxt.isoformat(timespec="minutes"))
         # Sleep in short steps so a clock change or container restart is handled cleanly.
         while datetime.now(cfg.tz) < nxt:
@@ -381,7 +462,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "auth":
         auth(cfg)
     elif args.command == "once":
-        sync(cfg, dry_run=args.dry_run)
+        summary = sync(cfg, dry_run=args.dry_run)
+        return 1 if summary["errors"] or summary["unreadable"] else 0
     elif args.command == "loop":
         require(cfg, google=True)
         loop(cfg)
