@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<CommunityApplications>
+
+  <Profile>
+    Copies one iCloud (CalDAV) calendar into its own Google calendar once a day, on Unraid. One-way and only touches its own copies. Template: icloud-gcal-sync. Source and setup guide: https://github.com/lwkalis/icloud-gcal-sync
+  </Profile>
+
+  <Icon>https://raw.githubusercontent.com/lwkalis/icloud-gcal-sync/main/icons/icloud-gcal-sync.png</Icon>
+
+  <WebPage>https://github.com/lwkalis/icloud-gcal-sync</WebPage>
+
+</CommunityApplications>
