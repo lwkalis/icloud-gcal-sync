@@ -1,6 +1,6 @@
 # icloud-gcal-sync
 
-Copies one iCloud (CalDAV) calendar into its own Google calendar once a day, on an Unraid server.
+Copies one iCloud (CalDAV) calendar into its own Google calendar once a day, running as a Docker container on Unraid.
 
 It is one-way and only touches its own copies. Events you add by hand on the Google calendar are left alone.
 
@@ -12,47 +12,112 @@ That makes a daily personal briefing possible: Claude can check the Google calen
 
 The data path is one way, iCloud to Google. Nothing is written back to iCloud, and nothing is sent anywhere else.
 
-## Setup on Unraid
+## Before you start
 
-1. **iCloud app-specific password.** At appleid.apple.com, sign in, go to Sign-In and Security > App-Specific Passwords, and create one named `icloud-gcal-sync`. Save it into a file named `icloud_app_password` in the data folder (below). Do not put it in the template.
-2. **Google API client.** In Google Cloud Console, create a project, enable the Google Calendar API, configure the OAuth consent screen (add yourself as a test user), and create an OAuth client of type "Desktop app". Download the JSON and save it as `client_secret.json` in the data folder.
-3. **Google calendar ID.** In Google Calendar settings for the target calendar, copy the Calendar ID under "Integrate calendar".
-4. **Create the data folder.** On the server, make `/mnt/user/appdata/icloud-gcal-sync/data`.
-5. **Install the template.** Download [`icloud-gcal-sync.xml`](https://github.com/lwkalis/unraid-templates/blob/main/icloud-gcal-sync.xml) from the unraid-templates repository and copy it to `/boot/config/plugins/dockerMan/templates-user/` on the flash drive. Unraid downloads the image itself, so there is nothing to build.
-6. **Add the container.** Docker tab > Add Container > Template > icloud-gcal-sync. Fill in your Apple ID, the Google calendar ID and the time zone. Do not press Apply until steps 1 to 3 are done.
-7. **Google sign-in (once).** Open the container console and run `python sync.py auth`. It prints a link. Open it on your PC, sign in, and approve. The sign-in listens on port 8765, so that port must be reachable from your PC during this step.
-8. **First run.** Run `python sync.py once --dry-run` to see what would change, then `python sync.py once`. After that the container keeps running and syncs daily at `RUN_AT`.
+You need:
 
-## Recommended: Google service account
+- An Unraid server (7.x) with Docker enabled.
+- An Apple ID with two-factor authentication turned on. The sync uses an app-specific password, not your normal Apple password.
+- A Google account that owns, or can share, the Google calendar you want to copy into.
+- About 30 minutes for the first setup.
 
-This is the simplest option and does not expire. Do this instead of the sign-in steps below.
+Nothing needs to be built. The container image is published at `ghcr.io/lwkalis/icloud-gcal-sync:latest`, and Unraid downloads it.
 
-1. In Google Cloud Console, open IAM & Admin > Service accounts, create one, and open it.
-2. Under Keys, choose Add key > Create new key > JSON. Save the file as `service_account.json` in the data folder. Treat it like a password.
-3. In Google Calendar, open the target calendar's settings > Share with specific people, add the service account's email address (it ends in `.iam.gserviceaccount.com`), and give it **Make changes to events** permission.
+## Step 1: Create the iCloud app-specific password
 
-The container uses the service account whenever `service_account.json` is present. The sign-in steps below are only needed if you don't use a service account.
+1. Go to [appleid.apple.com](https://appleid.apple.com), sign in, and open **Sign-In and Security > App-Specific Passwords**.
+2. Create a password named `icloud-gcal-sync`. Copy it; Apple shows it only once.
+3. Keep it for step 3. Do not put it in the Unraid template.
 
-## Google setup in detail
+## Step 2: Create the Google service account
 
-Step 2 above, step by step:
+The service account lets the container write to your calendar without signing in, and it doesn't expire.
 
-1. Go to console.cloud.google.com and create a project.
-2. Enable the **Google Calendar API** (APIs & Services > Library).
-3. Set up the **OAuth consent screen** (Google Auth Platform > Audience): choose External, add your own Google address under Test users.
-4. Create an **OAuth client ID** of type **Desktop app** (Clients > Create client), then download the JSON and save it as `client_secret.json`.
+1. Go to [console.cloud.google.com](https://console.cloud.google.com) and create a project (any name).
+2. Enable the **Google Calendar API**: **APIs & Services > Library**, search for "Google Calendar API", and click **Enable**.
+3. Go to **IAM & Admin > Service accounts**, click **Create service account**, and give it any name. You don't need to grant it any roles.
+4. Open the new service account, go to **Keys > Add key > Create new key**, choose **JSON**, and download the file. Save it on your PC as `service_account.json`. Treat it like a password.
+5. Copy the service account's email address. It ends in `.iam.gserviceaccount.com`.
+6. In Google Calendar, open the target calendar's **Settings and sharing > Share with specific people**, add that email address, and give it **Make changes to events** permission.
+7. In the same settings page, copy the **Calendar ID** under **Integrate calendar**. You'll need it in step 3.
 
-**Testing mode warning.** While the app is in Testing mode, Google expires its sign-in after about seven days, and the sync stops until you sign in again. To avoid that, publish the app in the Google Auth Platform (Audience > Publish app). Publishing may ask you to verify the app; the calendar scope is sensitive, so verification can take a while. Until then, expect to re-run the sign-in weekly.
+If you can't use a service account, see [Alternative: Google sign-in with OAuth](#alternative-google-sign-in-with-oauth) below.
+
+## Step 3: Set up the data folder on Unraid
+
+1. Create the folder `/mnt/user/appdata/icloud-gcal-sync/data` on the server (Unraid's Shares page or the terminal).
+2. Put two files in it:
+   - `icloud_app_password`: the app-specific password from step 1, as one line of text.
+   - `service_account.json`: the key file from step 2.
+3. The data folder holds your secrets. Don't share it or put it in a repository.
+
+## Step 4: Install the container
+
+1. Open the Unraid web page, go to the **Docker** tab, and click **Add Container**.
+2. Under **Template**, choose `icloud-gcal-sync`. If it isn't listed, copy the template file into the flash drive first:
+   - Download `https://raw.githubusercontent.com/lwkalis/unraid-templates/main/icloud-gcal-sync.xml`.
+   - Copy it to `/boot/config/plugins/dockerMan/templates-user/` on the flash drive, then reload the Docker page.
+   - Once the template is in Community Applications, you can install it from there instead.
+3. Fill in the fields:
+   - **iCloud Apple ID:** the Apple ID email that owns the calendar.
+   - **iCloud calendar name:** the exact name of the iCloud calendar (default `Calendar`). Use `python sync.py list` to see the names (see Troubleshooting).
+   - **Google calendar ID:** the Calendar ID from step 2.
+   - **Time zone** and **Daily run time:** leave the defaults unless you need different ones.
+4. Leave **Status page port** at `8090`, or change it to any free port on the server.
+5. Click **Apply**. Unraid pulls the image and starts the container.
+
+The container's **Data folder** must point to the data folder from step 3. Don't change it.
+
+## Step 5: Check that it works
+
+1. Open the status page at `http://<your-server-ip>:8090` (use the port you chose).
+2. Run a dry run first to see what would change, without writing anything:
+
+   ```
+   docker exec icloud-gcal-sync python sync.py once --dry-run
+   ```
+
+3. Run the real sync:
+
+   ```
+   docker exec icloud-gcal-sync python sync.py once
+   ```
+
+4. Refresh the status page. It should show **ok**, the counts, and the copied events.
+5. Open Google Calendar. The iCloud events should appear on the target calendar.
+
+After this the container runs by itself and syncs every day at `RUN_AT`.
+
+**You're done when:** the status page shows a successful run, and the events appear in Google Calendar.
+
+## Alternative: Google sign-in with OAuth
+
+Use this only if you can't create a service account. The sign-in expires, so the sync stops until you sign in again.
+
+1. In Google Cloud Console, create a project and enable the **Google Calendar API** (same as step 2 above).
+2. Set up the **OAuth consent screen** (**Google Auth Platform > Audience**): choose External, and add your own Google address under **Test users**.
+3. Create an **OAuth client ID** of type **Desktop app** (**Clients > Create client**). Download the JSON and save it as `client_secret.json` in the data folder.
+4. Run the sign-in once from the container:
+
+   ```
+   docker exec -it icloud-gcal-sync python sync.py auth
+   ```
+
+   It prints a link. Open it on your PC, sign in, and approve. The sign-in listens on port 8765 inside the container, so that port must be reachable from your PC during this step. If it isn't, run the sign-in on your PC with the same `client_secret.json` and copy the resulting `google_token.json` into the data folder.
+
+**Testing mode warning.** While the app is in Testing mode, Google expires its sign-in after about seven days. To avoid that, publish the app in the Google Auth Platform (**Audience > Publish app**). Publishing may ask you to verify the app, and verification can take a while. Until then, expect to sign in again weekly.
 
 ## Troubleshooting
 
-- **`Unauthorized` from iCloud:** the app-specific password is wrong or truncated. Create a new one at appleid.apple.com and replace the one-line `icloud_app_password` file. Check that `ICLOUD_USER` is the Apple ID that owns the calendar.
-- **`No iCloud calendar named ...`:** the name in `ICLOUD_CALENDAR` must match exactly, including spaces. Run `python sync.py list` to see the names. A calendar can have a trailing space; if so, copy the name exactly.
-- **`Not signed in to Google yet`:** run `python sync.py auth`. The sign-in runs on the machine where you run it; if the browser can't reach the container's port 8765, run the sign-in on your PC with the same `client_secret.json` and copy the resulting `google_token.json` into the data folder.
+- **`Unauthorized` from iCloud:** the app-specific password is wrong or truncated. Create a new one at appleid.apple.com and replace the one-line `icloud_app_password` file. Check that the Apple ID is the one that owns the calendar.
+- **`No iCloud calendar named ...`:** the name in `ICLOUD_CALENDAR` must match exactly, including spaces. Run `docker exec icloud-gcal-sync python sync.py list` to see the names. A calendar can have a trailing space; if so, copy the name exactly.
+- **`Not signed in to Google yet`:** you have no service account file, and no OAuth sign-in yet. Follow step 2 or the OAuth section.
 - **`Access blocked` at Google sign-in:** the Google account you use isn't on the Test users list. Add it under Audience, or publish the app.
+- **`add failed for ...` or `update failed for ...` in the log:** Google refused the write. Usually the service account hasn't been given **Make changes to events** on the target calendar (step 2, item 6). Check the Calendar ID too.
 - **`above MAX_DELETES`:** many events are gone from iCloud, so the sync is holding its adds and deletes. If that is expected, run `docker exec -e MAX_DELETES=200 icloud-gcal-sync python sync.py once --dry-run`, check the list, then run it again without `--dry-run`.
 - **`can't read iCloud event ...`:** the log names the event. Deletes stay off until you fix or remove it in iCloud.
-- **Nothing copied:** `python sync.py once --dry-run` shows what would change. Check the calendar name first.
+- **Status page doesn't load:** check the port in the container settings, and that nothing else on the server uses it. Port 8080 is often taken (for example by Immich), so 8090 is the default here.
+- **Nothing copied:** run the dry run from step 5 first. Check the calendar name.
 - **Copies are created on every container start.** The container runs one sync as soon as it starts, then daily at `RUN_AT`. Restart it only when you want a sync.
 
 ## Settings
@@ -67,10 +132,11 @@ Step 2 above, step by step:
 | `PAST_DAYS` | `30` | Days back to copy |
 | `FUTURE_DAYS` | `365` | Days ahead to copy |
 | `MAX_DELETES` | `25` | If more events than this are gone from iCloud, the run skips adds and deletes |
+| `STATUS_PORT` | `8080` inside the container | Port for the status page. `0` turns it off. The Unraid template maps it to host port 8090. |
 
 ## Status page
 
-The container serves a read-only status page on port 8080 (set `STATUS_PORT`, or the port in the Unraid template; `0` turns it off). It shows the last run's result and counts, the last error, and when the next run is due. It refreshes every minute. The same data is at `/status.json`.
+The container serves a read-only status page (port 8080 inside the container; the Unraid template maps it to host port 8090). It shows the last run's result and counts, the last error, and when the next run is due. It refreshes every minute. The same data is at `/status.json`.
 
 The page also lists the copied events from the last sync (start, end and title), so you can see the copies are really there. Event titles are visible to anyone who can reach the port, but the page never shows account names, calendar IDs, or passwords, and `/status.json` leaves the event list out. Open it from your network only: don't forward the port on your router.
 
@@ -93,6 +159,6 @@ The tests are offline. They need `icalendar`, which `caldav` installs.
 ## Files
 
 - `sync.py`: the sync script (`list`, `auth`, `once [--dry-run]`, `loop`)
-- `Dockerfile`, `build.sh`: container image (`build.sh` makes a local copy for testing)
+- `Dockerfile`, `build.sh`: the container image. The published image is built from these on every push to `main`. `build.sh` makes a local copy for testing only.
 - The Unraid template is in [unraid-templates](https://github.com/lwkalis/unraid-templates/blob/main/icloud-gcal-sync.xml).
-- `data/`: secrets and tokens. Never commit it.
+- `data/`: secrets and tokens on your server. Never commit it.
