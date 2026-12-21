@@ -4,6 +4,14 @@ Copies one iCloud (CalDAV) calendar into its own Google calendar once a day, on 
 
 It is one-way and only touches its own copies. Events you add by hand on the Google calendar are left alone.
 
+## Why it exists
+
+Many people keep their calendar in iCloud, but the AI assistants that can read a calendar (such as Claude's Google Calendar connector) only see Google Calendar. This tool mirrors one iCloud calendar into a Google calendar every day, so an assistant can read the whole schedule in one place.
+
+That makes a daily personal briefing possible: Claude can check the Google calendar each morning and summarize the day ahead, such as today's events, travel time, and upcoming deadlines, without you copying anything by hand.
+
+The data path is one way, iCloud to Google. Nothing is written back to iCloud, and nothing is sent anywhere else.
+
 ## Setup on Unraid
 
 1. **iCloud app-specific password.** At appleid.apple.com, sign in, go to Sign-In and Security > App-Specific Passwords, and create one named `icloud-gcal-sync`. Save it into a file named `icloud_app_password` in the data folder (below). Do not put it in the template.
