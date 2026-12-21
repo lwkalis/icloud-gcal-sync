@@ -20,7 +20,7 @@
   <Requires></Requires>
   <Config Name="Data folder" Target="/data" Default="/mnt/user/appdata/icloud-gcal-sync/data" Mode="rw" Description="Holds the iCloud app-specific password file and the Google sign-in files. Keep it private." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/icloud-gcal-sync/data</Config>
   <Config Name="iCloud Apple ID" Target="ICLOUD_USER" Default="" Mode="" Description="Your Apple ID email address. The app-specific password goes in icloud_app_password inside the data folder, not here." Type="Variable" Display="always" Required="true" Mask="false"></Config>
-  <Config Name="iCloud calendar name" Target="ICLOUD_CALENDAR" Default="Family" Mode="" Description="Exact name of the iCloud calendar to copy." Type="Variable" Display="always" Required="false" Mask="false">Family</Config>
+  <Config Name="iCloud calendar name" Target="ICLOUD_CALENDAR" Default="Calendar" Mode="" Description="Exact name of the iCloud calendar to copy." Type="Variable" Display="always" Required="false" Mask="false">Calendar</Config>
   <Config Name="Google calendar ID" Target="GOOGLE_CALENDAR_ID" Default="" Mode="" Description="ID of the Google calendar to copy into (Google Calendar settings, Integrate calendar)." Type="Variable" Display="always" Required="true" Mask="false"></Config>
   <Config Name="Time zone" Target="TZ" Default="America/Detroit" Mode="" Description="Time zone used for the daily run and event times." Type="Variable" Display="always" Required="false" Mask="false">America/Detroit</Config>
   <Config Name="Daily run time" Target="RUN_AT" Default="03:30" Mode="" Description="Time of day (24-hour HH:MM) for the daily sync." Type="Variable" Display="always" Required="false" Mask="false">03:30</Config>

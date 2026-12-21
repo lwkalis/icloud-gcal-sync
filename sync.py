@@ -63,7 +63,7 @@ def load_config() -> Config:
     cfg = Config(
         icloud_user=os.environ.get("ICLOUD_USER", ""),
         icloud_password=pw_file.read_text().strip() if pw_file.exists() else "",
-        icloud_calendar=os.environ.get("ICLOUD_CALENDAR", "Family"),
+        icloud_calendar=os.environ.get("ICLOUD_CALENDAR", "Calendar"),
         google_calendar_id=os.environ.get("GOOGLE_CALENDAR_ID", ""),
         client_secret=Path(os.environ.get("GOOGLE_CLIENT_SECRET", data_dir / "client_secret.json")),
         token_file=Path(os.environ.get("GOOGLE_TOKEN_FILE", data_dir / "google_token.json")),

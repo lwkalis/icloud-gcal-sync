@@ -53,7 +53,7 @@ Step 2 above, step by step:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `ICLOUD_USER` | (required) | Apple ID email |
-| `ICLOUD_CALENDAR` | `Family` | Exact name of the iCloud calendar |
+| `ICLOUD_CALENDAR` | `Calendar` | Exact name of the iCloud calendar |
 | `GOOGLE_CALENDAR_ID` | (required) | Target Google calendar ID |
 | `TZ` | `America/Detroit` | Time zone |
 | `RUN_AT` | `03:30` | Daily sync time, 24-hour |
