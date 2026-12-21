@@ -69,6 +69,12 @@ Step 2 above, step by step:
 | `FUTURE_DAYS` | `365` | Days ahead to copy |
 | `MAX_DELETES` | `25` | If more events than this are gone from iCloud, the run skips adds and deletes |
 
+## Status page
+
+The container serves a read-only status page on port 8080 (set `STATUS_PORT`, or the port in the Unraid template; `0` turns it off). It shows the last run's result and counts, the last error, and when the next run is due. It refreshes every minute. The same data is at `/status.json`.
+
+It only answers GET and HEAD requests and shows no account names, calendar IDs, or passwords. Open it from your network only: don't forward the port on your router.
+
 ## Safety
 
 - If iCloud returns no events, deletes are skipped.

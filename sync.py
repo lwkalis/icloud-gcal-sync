@@ -14,13 +14,16 @@ left alone.
 
 import argparse
 import hashlib
+import html
 import json
 import logging
 import os
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -34,8 +37,33 @@ GOOGLE_RETRIES = 5            # per Google call, with backoff, for rate limits a
 RETRY_MINUTES = 15            # wait before repeating a failed daily sync
 MAX_SYNC_RETRIES = 3          # then wait for the next scheduled time
 AUTH_PORT = 8765
+STATUS_PORT = int(os.environ.get("STATUS_PORT", "8080"))  # read-only status page; 0 turns it off
 
 log = logging.getLogger("icloud-gcal-sync")
+
+# Shared between the sync loop and the status page. Holds no secrets: no account names,
+# calendar IDs or passwords.
+_status_lock = threading.Lock()
+STATUS: dict = {
+    "running": False,
+    "last_run": None,      # ISO time the last sync started
+    "last_finished": None,  # ISO time it finished
+    "last_result": None,    # "ok", "error", or None before the first run
+    "summary": None,        # counts from the last sync
+    "error": None,          # short message from the last failure
+    "failures": 0,          # failed runs in a row
+    "next_run": None,       # ISO time of the next attempt
+}
+
+
+def _set_status(**changes) -> None:
+    with _status_lock:
+        STATUS.update(changes)
+
+
+def status_snapshot() -> dict:
+    with _status_lock:
+        return dict(STATUS, summary=dict(STATUS["summary"]) if STATUS["summary"] else None)
 
 
 # --------------------------------------------------------------------------- config
@@ -428,17 +456,119 @@ def next_attempt(now: datetime, run_at: str, failures: int) -> datetime:
     return scheduled
 
 
+class _StatusHandler(BaseHTTPRequestHandler):
+    """Read-only: GET and HEAD for the page and its JSON. Every other method is refused."""
+
+    def _send(self, code: int, body: str, ctype: str) -> None:
+        data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path == "/":
+            self._send(200, render_status_html(status_snapshot(), datetime.now().astimezone()), "text/html; charset=utf-8")
+        elif path == "/status.json":
+            self._send(200, json.dumps(status_snapshot(), indent=2), "application/json")
+        else:
+            self._send(404, "Not found", "text/plain; charset=utf-8")
+
+    do_HEAD = do_GET
+
+    def _refuse(self) -> None:
+        self._send(405, "Read-only status page", "text/plain; charset=utf-8")
+
+    do_POST = do_PUT = do_PATCH = do_DELETE = _refuse
+
+    def log_message(self, fmt, *args) -> None:  # keep request noise out of the container log
+        pass
+
+
+def render_status_html(snap: dict, now: datetime) -> str:
+    def fmt(value) -> str:
+        return html.escape(value.replace("T", " ")[:16]) if value else "never"
+
+    result = snap["last_result"] or "no run yet"
+    colour = {"ok": "#1a7f37", "error": "#cf222e"}.get(snap["last_result"], "#57606a")
+    if snap["running"]:
+        result = "running now"
+        colour = "#0969da"
+    rows = []
+    if snap["summary"]:
+        s = snap["summary"]
+        for label, key in [
+            ("In iCloud window", "in_icloud"), ("Added", "added"), ("Updated", "updated"),
+            ("Deleted", "deleted"), ("Unchanged", "unchanged"), ("Adds skipped (safety)", "adds_skipped"),
+            ("Deletes skipped (safety)", "deletes_skipped"), ("Unreadable iCloud events", "unreadable"),
+            ("Errors", "errors"),
+        ]:
+            rows.append(f"<tr><th>{label}</th><td>{html.escape(str(s.get(key, 0)))}</td></tr>")
+    error = f'<p class="err">Last error: {html.escape(snap["error"])}</p>' if snap["error"] else ""
+    table = f"<table>{''.join(rows)}</table>" if rows else "<p>No sync has finished yet.</p>"
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="60">
+<title>icloud-gcal-sync status</title>
+<style>
+body {{ font-family: system-ui, sans-serif; max-width: 640px; margin: 32px auto; padding: 0 16px; color: #1f2328; }}
+h1 {{ font-size: 1.4rem; }}
+.status {{ font-weight: 600; color: {colour}; }}
+table {{ border-collapse: collapse; width: 100%; margin-top: 12px; }}
+th, td {{ text-align: left; padding: 6px 8px; border-bottom: 1px solid #d0d7de; }}
+th {{ font-weight: 500; }}
+.err {{ color: #cf222e; }}
+.muted {{ color: #57606a; font-size: .9rem; }}
+</style></head>
+<body>
+<h1>icloud-gcal-sync</h1>
+<p>Last result: <span class="status">{html.escape(result)}</span></p>
+<p>Last run started: {fmt(snap["last_run"])} &middot; finished: {fmt(snap["last_finished"])}</p>
+<p>Next run: {fmt(snap["next_run"])}</p>
+{error}
+{table}
+<p class="muted">Read-only. Refreshes every minute. JSON at <a href="/status.json">/status.json</a>. Page generated {html.escape(now.strftime("%Y-%m-%d %H:%M"))}.</p>
+</body></html>
+"""
+
+
+def start_status_server(port: int) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer(("0.0.0.0", port), _StatusHandler)
+    threading.Thread(target=server.serve_forever, daemon=True, name="status-page").start()
+    log.info("Status page on port %d", server.server_address[1])
+    return server
+
+
 def loop(cfg: Config) -> None:
     log.info("Starting: one sync now, then daily at %s (%s)", cfg.run_at, cfg.tz.key)
+    if STATUS_PORT > 0:
+        try:
+            start_status_server(STATUS_PORT)
+        except OSError as exc:  # port taken: the sync still runs
+            log.warning("status page not started on port %d: %s", STATUS_PORT, exc)
     failures = 0  # in a row, since the last success or the last time retries ran out
     while True:
+        started = datetime.now(cfg.tz)
+        _set_status(running=True, last_run=started.isoformat(timespec="seconds"))
         try:
-            failed = sync(cfg)["errors"] > 0
+            summary = sync(cfg)
+            failed = summary["errors"] > 0
+            _set_status(summary=summary, error=None)
         except (Exception, SystemExit) as exc:  # sys.exit() is used for "not signed in yet" etc.
             log.error("sync failed: %s", exc)
             failed = True
+            _set_status(error=str(exc)[:300] or exc.__class__.__name__)
         failures = failures + 1 if failed else 0
         nxt = next_attempt(datetime.now(cfg.tz), cfg.run_at, failures)
+        _set_status(running=False, last_finished=datetime.now(cfg.tz).isoformat(timespec="seconds"),
+                    last_result="error" if failed else "ok", failures=failures,
+                    next_run=nxt.isoformat(timespec="minutes"))
         if failures > MAX_SYNC_RETRIES:
             failures = 0
         log.info("next sync at %s", nxt.isoformat(timespec="minutes"))

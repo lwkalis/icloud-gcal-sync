@@ -13,5 +13,8 @@ COPY sync.py .
 
 VOLUME ["/data"]
 
+# Read-only status page (see README). Set STATUS_PORT=0 to turn it off.
+EXPOSE 8080
+
 ENTRYPOINT ["python", "-u", "sync.py"]
 CMD ["loop"]

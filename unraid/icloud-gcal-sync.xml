@@ -11,13 +11,14 @@
   <Project>https://github.com/lwkalis/icloud-gcal-sync</Project>
   <Overview>Copies one iCloud (CalDAV) calendar into its own Google calendar once a day. One-way: it only adds, updates and removes its own copies on the Google calendar.</Overview>
   <Category>Tools:</Category>
-  <WebUI></WebUI>
+  <WebUI>http://[IP]:[PORT:8080]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/lwkalis/icloud-gcal-sync/main/unraid/icloud-gcal-sync.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/lwkalis/icloud-gcal-sync/main/icons/icloud-gcal-sync.png</Icon>
   <ExtraParams>--user=99:100</ExtraParams>
   <PostArgs></PostArgs>
   <CPUset></CPUset>
   <Requires></Requires>
+  <Config Name="Status page port" Target="8080" Default="8080" Mode="tcp" Description="Port for the read-only status page (open it in a browser on your network). Set to 0 in the container to turn it off." Type="Port" Display="always" Required="false" Mask="false">8080</Config>
   <Config Name="Data folder" Target="/data" Default="/mnt/user/appdata/icloud-gcal-sync/data" Mode="rw" Description="Holds the iCloud app-specific password file and the Google sign-in files. Keep it private." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/icloud-gcal-sync/data</Config>
   <Config Name="iCloud Apple ID" Target="ICLOUD_USER" Default="" Mode="" Description="Your Apple ID email address. The app-specific password goes in icloud_app_password inside the data folder, not here." Type="Variable" Display="always" Required="true" Mask="false"></Config>
   <Config Name="iCloud calendar name" Target="ICLOUD_CALENDAR" Default="Calendar" Mode="" Description="Exact name of the iCloud calendar to copy." Type="Variable" Display="always" Required="false" Mask="false">Calendar</Config>
