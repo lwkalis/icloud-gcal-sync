@@ -18,11 +18,10 @@ The data path is one way, iCloud to Google. Nothing is written back to iCloud, a
 2. **Google API client.** In Google Cloud Console, create a project, enable the Google Calendar API, configure the OAuth consent screen (add yourself as a test user), and create an OAuth client of type "Desktop app". Download the JSON and save it as `client_secret.json` in the data folder.
 3. **Google calendar ID.** In Google Calendar settings for the target calendar, copy the Calendar ID under "Integrate calendar".
 4. **Create the data folder.** On the server, make `/mnt/user/appdata/icloud-gcal-sync/data`.
-5. **Install the template.** Copy `unraid/icloud-gcal-sync.xml` to `/boot/config/plugins/dockerMan/templates-user/` on the flash drive.
-6. **Build the image.** From the project folder, run `build.sh` (or `docker build -t icloud-gcal-sync:local .`).
-7. **Add the container.** Docker tab > Add Container > Template > icloud-gcal-sync. Fill in your Apple ID, the Google calendar ID and the time zone. Do not press Apply until steps 1 to 3 are done.
-8. **Google sign-in (once).** Open the container console and run `python sync.py auth`. It prints a link. Open it on your PC, sign in, and approve. The sign-in listens on port 8765, so that port must be reachable from your PC during this step.
-9. **First run.** Run `python sync.py once --dry-run` to see what would change, then `python sync.py once`. After that the container keeps running and syncs daily at `RUN_AT`.
+5. **Install the template.** Download [`icloud-gcal-sync.xml`](https://github.com/lwkalis/unraid-templates/blob/main/icloud-gcal-sync.xml) from the unraid-templates repository and copy it to `/boot/config/plugins/dockerMan/templates-user/` on the flash drive. Unraid downloads the image itself, so there is nothing to build.
+6. **Add the container.** Docker tab > Add Container > Template > icloud-gcal-sync. Fill in your Apple ID, the Google calendar ID and the time zone. Do not press Apply until steps 1 to 3 are done.
+7. **Google sign-in (once).** Open the container console and run `python sync.py auth`. It prints a link. Open it on your PC, sign in, and approve. The sign-in listens on port 8765, so that port must be reachable from your PC during this step.
+8. **First run.** Run `python sync.py once --dry-run` to see what would change, then `python sync.py once`. After that the container keeps running and syncs daily at `RUN_AT`.
 
 ## Recommended: Google service account
 
@@ -94,6 +93,6 @@ The tests are offline. They need `icalendar`, which `caldav` installs.
 ## Files
 
 - `sync.py`: the sync script (`list`, `auth`, `once [--dry-run]`, `loop`)
-- `Dockerfile`, `build.sh`: container image
-- `unraid/icloud-gcal-sync.xml`: Unraid Docker template
+- `Dockerfile`, `build.sh`: container image (`build.sh` makes a local copy for testing)
+- The Unraid template is in [unraid-templates](https://github.com/lwkalis/unraid-templates/blob/main/icloud-gcal-sync.xml).
 - `data/`: secrets and tokens. Never commit it.
