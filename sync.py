@@ -53,7 +53,11 @@ STATUS: dict = {
     "error": None,          # short message from the last failure
     "failures": 0,          # failed runs in a row
     "next_run": None,       # ISO time of the next attempt
+    "events": [],           # copies in the Google calendar from the last sync (shown on the page only)
+    "events_total": 0,
 }
+
+EVENT_ROWS_MAX = 200  # the status page lists at most this many copies
 
 
 def _set_status(**changes) -> None:
@@ -332,6 +336,16 @@ def plan(desired: dict[str, dict], existing: dict[str, dict], dupes: list[dict])
     return creates, updates, deletes, unchanged
 
 
+def event_rows(desired: dict[str, dict]) -> list[dict]:
+    """Title and times of each copy, soonest first, for the status page."""
+    rows = []
+    for body in desired.values():
+        start = body["start"].get("dateTime") or body["start"].get("date", "")
+        end = body["end"].get("dateTime") or body["end"].get("date", "")
+        rows.append({"summary": body["summary"], "start": start, "end": end})
+    return sorted(rows, key=lambda r: r["start"])
+
+
 def sync(cfg: Config, dry_run: bool = False) -> dict:
     require(cfg, google=True)
     now = datetime.now(cfg.tz)
@@ -341,6 +355,8 @@ def sync(cfg: Config, dry_run: bool = False) -> dict:
     components = fetch_icloud_events(cfg, tmin, tmax)
     desired, unreadable = desired_copies(components, cfg.tz)
     log.info("iCloud: %d events in window (%d after de-duplication)", len(components), len(desired))
+    rows = event_rows(desired)
+    _set_status(events=rows[:EVENT_ROWS_MAX], events_total=len(rows))
 
     service = google_service(cfg)
     existing, dupes = existing_copies(service, cfg.google_calendar_id, tmin, tmax)
@@ -511,6 +527,19 @@ def render_status_html(snap: dict, now: datetime) -> str:
             rows.append(f"<tr><th>{label}</th><td>{html.escape(str(s.get(key, 0)))}</td></tr>")
     error = f'<p class="err">Last error: {html.escape(snap["error"])}</p>' if snap["error"] else ""
     table = f"<table>{''.join(rows)}</table>" if rows else "<p>No sync has finished yet.</p>"
+    events = snap.get("events") or []
+    total = snap.get("events_total") or 0
+    if events:
+        items = "".join(
+            f"<tr><td>{html.escape(e['start'].replace('T', ' ')[:16])}</td>"
+            f"<td>{html.escape(e['end'].replace('T', ' ')[:16])}</td>"
+            f"<td>{html.escape(e['summary'])}</td></tr>"
+            for e in events)
+        more = f"<p class=\"muted\">Showing {len(events)} of {total}.</p>" if total > len(events) else ""
+        event_html = (f"<h2>Copied events ({total})</h2>"
+                      f"<table><tr><th>Start</th><th>End</th><th>Title</th></tr>{items}</table>{more}")
+    else:
+        event_html = "<h2>Copied events</h2><p>None in the sync window.</p>"
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -533,6 +562,7 @@ th {{ font-weight: 500; }}
 <p>Next run: {fmt(snap["next_run"])}</p>
 {error}
 {table}
+{event_html}
 <p class="muted">Read-only. Refreshes every minute. JSON at <a href="/status.json">/status.json</a>. Page generated {html.escape(now.strftime("%Y-%m-%d %H:%M"))}.</p>
 </body></html>
 """

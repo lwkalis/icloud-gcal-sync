@@ -72,7 +72,7 @@ Step 2 above, step by step:
 
 The container serves a read-only status page on port 8080 (set `STATUS_PORT`, or the port in the Unraid template; `0` turns it off). It shows the last run's result and counts, the last error, and when the next run is due. It refreshes every minute. The same data is at `/status.json`.
 
-It only answers GET and HEAD requests and shows no account names, calendar IDs, or passwords. Open it from your network only: don't forward the port on your router.
+The page also lists the copied events from the last sync (start, end and title), so you can see the copies are really there. Event titles are visible to anyone who can reach the port, but the page never shows account names, calendar IDs, or passwords, and `/status.json` leaves the event list out. Open it from your network only: don't forward the port on your router.
 
 ## Safety
 

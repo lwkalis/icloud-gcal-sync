@@ -41,6 +41,30 @@ class StatusPageTests(unittest.TestCase):
         self.assertIn("No sync has finished yet", page)
 
 
+class EventListTests(unittest.TestCase):
+    def test_rows_sorted_and_all_day_handled(self):
+        desired = {
+            "b": {"summary": "Later", "start": {"dateTime": "2026-02-01T10:00:00-05:00"},
+                  "end": {"dateTime": "2026-02-01T11:00:00-05:00"}},
+            "a": {"summary": "Holiday", "start": {"date": "2026-01-05"}, "end": {"date": "2026-01-06"}},
+        }
+        rows = sync.event_rows(desired)
+        self.assertEqual([r["summary"] for r in rows], ["Holiday", "Later"])
+        self.assertEqual(rows[0]["start"], "2026-01-05")
+
+    def test_titles_are_escaped_on_page(self):
+        snap = _snap(events=[{"summary": "<b>Dentist</b>", "start": "2026-01-05T09:00", "end": "2026-01-05T10:00"}],
+                     events_total=1)
+        page = sync.render_status_html(snap, datetime(2026, 1, 1, 9, 0))
+        self.assertIn("Copied events (1)", page)
+        self.assertNotIn("<b>Dentist</b>", page)
+        self.assertIn("&lt;b&gt;Dentist", page)
+
+    def test_empty_list_message(self):
+        page = sync.render_status_html(_snap(), datetime(2026, 1, 1, 9, 0))
+        self.assertIn("None in the sync window", page)
+
+
 class StatusServerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
